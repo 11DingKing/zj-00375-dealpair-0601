@@ -70,6 +70,7 @@ router.put("/:id/status", (req, res) => {
   if (status === "cancelled") {
     const supply = store.supplies.find((s) => s.id === order.supplyId);
     if (supply) {
+      supply.lockedQty -= order.remainingQty;
       supply.availableQty += order.remainingQty;
       if (supply.status === "closed") supply.status = "active";
     }
@@ -159,17 +160,16 @@ router.post("/:id/deliver", (req, res) => {
   }
 
   const supply = store.supplies.find((s) => s.id === order.supplyId);
-  if (supply && batchQty > supply.availableQty) {
+  if (supply && batchQty > supply.lockedQty) {
     return res.status(400).json({
-      error: `货源可供量不足: 可供 ${supply.availableQty}，请求 ${batchQty}`,
-      availableQty: supply.availableQty,
+      error: `货源锁定量不足: 锁定 ${supply.lockedQty}，请求 ${batchQty}`,
+      lockedQty: supply.lockedQty,
       suggestion: "只能部分成交，请减少交货数量",
     });
   }
 
   if (supply) {
-    supply.availableQty -= batchQty;
-    if (supply.availableQty === 0) supply.status = "closed";
+    supply.lockedQty -= batchQty;
   }
 
   const delivery = store.createDelivery({
@@ -236,6 +236,46 @@ router.post("/:id/rate", (req, res) => {
   });
 
   res.status(201).json(rating);
+});
+
+router.post("/:id/return", (req, res) => {
+  const { qty, reason } = req.body;
+  if (!qty || qty <= 0) {
+    return res.status(400).json({ error: "退货数量必须大于0" });
+  }
+
+  const order = store.orders.find((o) => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: "订单不存在" });
+  if (!["partial_delivery", "completed"].includes(order.status)) {
+    return res.status(400).json({ error: "当前订单状态不允许退货" });
+  }
+
+  const deliveredQty = order.totalQty - order.remainingQty;
+  if (qty > deliveredQty) {
+    return res.status(400).json({
+      error: `退货量超出已交付量: 已交付 ${deliveredQty}，请求 ${qty}`,
+      deliveredQty,
+    });
+  }
+
+  const supply = store.supplies.find((s) => s.id === order.supplyId);
+  if (supply) {
+    supply.availableQty += qty;
+    if (supply.status === "closed") supply.status = "active";
+  }
+
+  order.remainingQty += qty;
+  if (order.status === "completed") {
+    order.status = "partial_delivery";
+  }
+  order.updatedAt = store.now();
+
+  res.json({
+    message: "退货成功",
+    returnedQty: qty,
+    reason: reason || "",
+    order,
+  });
 });
 
 module.exports = router;

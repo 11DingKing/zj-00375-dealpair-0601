@@ -68,11 +68,9 @@ router.get("/demand/:demandId", (req, res) => {
 router.post("/create-order", (req, res) => {
   const { supplyId, demandId, negotiatedPrice, totalQty } = req.body;
   if (!supplyId || !demandId || negotiatedPrice == null || !totalQty) {
-    return res
-      .status(400)
-      .json({
-        error: "缺少必填字段: supplyId, demandId, negotiatedPrice, totalQty",
-      });
+    return res.status(400).json({
+      error: "缺少必填字段: supplyId, demandId, negotiatedPrice, totalQty",
+    });
   }
 
   const supply = store.supplies.find((s) => s.id === supplyId);
@@ -101,6 +99,7 @@ router.post("/create-order", (req, res) => {
 
   const actualQty = Math.min(totalQty, supply.availableQty);
   supply.availableQty -= actualQty;
+  supply.lockedQty += actualQty;
   if (supply.availableQty === 0) supply.status = "closed";
 
   demand.status = "closed";

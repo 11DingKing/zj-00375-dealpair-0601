@@ -34,6 +34,7 @@ app.get("/", (req, res) => {
         deliver: "POST /api/orders/:id/deliver",
         receive: "POST /api/orders/:id/deliveries/:deliveryId/receive",
         rate: "POST /api/orders/:id/rate",
+        return: "POST /api/orders/:id/return",
       },
       stats: {
         overview: "GET /api/stats/overview",

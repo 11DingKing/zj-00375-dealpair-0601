@@ -3,16 +3,21 @@ const router = express.Router();
 const store = require("../store");
 
 router.get("/overview", (req, res) => {
-  const completedOrPartial = store.orders.filter((o) =>
-    ["completed", "partial_delivery", "deposit_paid"].includes(o.status),
+  const activeOrders = store.orders.filter((o) => o.status !== "cancelled");
+
+  const contractedAmount = activeOrders.reduce(
+    (sum, o) => sum + o.totalQty * o.negotiatedPrice,
+    0,
   );
 
-  const totalAmount = completedOrPartial.reduce((sum, o) => {
+  const deliveredAmount = activeOrders.reduce((sum, o) => {
     const deliveredQty = o.totalQty - o.remainingQty;
     return sum + deliveredQty * o.negotiatedPrice;
   }, 0);
 
-  const depositAmount = completedOrPartial.reduce(
+  const pendingAmount = contractedAmount - deliveredAmount;
+
+  const depositAmount = activeOrders.reduce(
     (sum, o) => sum + o.depositAmount,
     0,
   );
@@ -44,18 +49,26 @@ router.get("/overview", (req, res) => {
         category: o.category,
         orderCount: 0,
         totalQty: 0,
-        totalAmount: 0,
+        contractedAmount: 0,
+        deliveredAmount: 0,
+        pendingAmount: 0,
       };
     }
     originStats[o.origin].orderCount += 1;
     const deliveredQty = o.totalQty - o.remainingQty;
+    const orderContracted = o.totalQty * o.negotiatedPrice;
+    const orderDelivered = deliveredQty * o.negotiatedPrice;
     originStats[o.origin].totalQty += deliveredQty;
-    originStats[o.origin].totalAmount +=
-      Math.round(deliveredQty * o.negotiatedPrice * 100) / 100;
+    originStats[o.origin].contractedAmount +=
+      Math.round(orderContracted * 100) / 100;
+    originStats[o.origin].deliveredAmount +=
+      Math.round(orderDelivered * 100) / 100;
+    originStats[o.origin].pendingAmount +=
+      Math.round((orderContracted - orderDelivered) * 100) / 100;
   });
 
   const originPopularity = Object.values(originStats).sort(
-    (a, b) => b.totalAmount - a.totalAmount,
+    (a, b) => b.deliveredAmount - a.deliveredAmount,
   );
 
   res.json({
@@ -72,7 +85,9 @@ router.get("/overview", (req, res) => {
       completed: store.orders.filter((o) => o.status === "completed").length,
       cancelled: store.orders.filter((o) => o.status === "cancelled").length,
     },
-    totalTransactionAmount: Math.round(totalAmount * 100) / 100,
+    contractedAmount: Math.round(contractedAmount * 100) / 100,
+    deliveredAmount: Math.round(deliveredAmount * 100) / 100,
+    pendingAmount: Math.round(pendingAmount * 100) / 100,
     totalDepositAmount: Math.round(depositAmount * 100) / 100,
     avgNegotiationRounds: Math.round(avgNegotiationRounds * 100) / 100,
     negotiationDetails: allNegRounds,
@@ -87,10 +102,17 @@ router.get("/amount", (req, res) => {
   if (category) filtered = filtered.filter((o) => o.category === category);
   if (origin) filtered = filtered.filter((o) => o.origin === origin);
 
-  const totalAmount = filtered.reduce((sum, o) => {
+  const contractedAmount = filtered.reduce(
+    (sum, o) => sum + o.totalQty * o.negotiatedPrice,
+    0,
+  );
+
+  const deliveredAmount = filtered.reduce((sum, o) => {
     const deliveredQty = o.totalQty - o.remainingQty;
     return sum + deliveredQty * o.negotiatedPrice;
   }, 0);
+
+  const pendingAmount = contractedAmount - deliveredAmount;
 
   const orderAmount = filtered.map((o) => ({
     orderId: o.id,
@@ -100,12 +122,18 @@ router.get("/amount", (req, res) => {
     totalQty: o.totalQty,
     deliveredQty: o.totalQty - o.remainingQty,
     remainingQty: o.remainingQty,
-    amount: (o.totalQty - o.remainingQty) * o.negotiatedPrice,
+    contractedAmount: Math.round(o.totalQty * o.negotiatedPrice * 100) / 100,
+    deliveredAmount:
+      Math.round((o.totalQty - o.remainingQty) * o.negotiatedPrice * 100) / 100,
+    pendingAmount: Math.round(o.remainingQty * o.negotiatedPrice * 100) / 100,
+    depositAmount: o.depositAmount,
     status: o.status,
   }));
 
   res.json({
-    totalAmount: Math.round(totalAmount * 100) / 100,
+    contractedAmount: Math.round(contractedAmount * 100) / 100,
+    deliveredAmount: Math.round(deliveredAmount * 100) / 100,
+    pendingAmount: Math.round(pendingAmount * 100) / 100,
     orderCount: filtered.length,
     orders: orderAmount,
   });
@@ -147,7 +175,9 @@ router.get("/origin-popularity", (req, res) => {
         orderCount: 0,
         totalOrderedQty: 0,
         totalDeliveredQty: 0,
-        totalAmount: 0,
+        contractedAmount: 0,
+        deliveredAmount: 0,
+        pendingAmount: 0,
         avgNegotiatedPrice: { sum: 0, count: 0 },
       };
     }
@@ -157,8 +187,12 @@ router.get("/origin-popularity", (req, res) => {
     stat.totalOrderedQty += o.totalQty;
     const deliveredQty = o.totalQty - o.remainingQty;
     stat.totalDeliveredQty += deliveredQty;
-    stat.totalAmount +=
-      Math.round(deliveredQty * o.negotiatedPrice * 100) / 100;
+    const orderContracted = o.totalQty * o.negotiatedPrice;
+    const orderDelivered = deliveredQty * o.negotiatedPrice;
+    stat.contractedAmount += Math.round(orderContracted * 100) / 100;
+    stat.deliveredAmount += Math.round(orderDelivered * 100) / 100;
+    stat.pendingAmount +=
+      Math.round((orderContracted - orderDelivered) * 100) / 100;
     stat.avgNegotiatedPrice.sum += o.negotiatedPrice;
     stat.avgNegotiatedPrice.count += 1;
   });
@@ -169,20 +203,23 @@ router.get("/origin-popularity", (req, res) => {
     orderCount: s.orderCount,
     totalOrderedQty: s.totalOrderedQty,
     totalDeliveredQty: s.totalDeliveredQty,
-    totalAmount: Math.round(s.totalAmount * 100) / 100,
+    contractedAmount: Math.round(s.contractedAmount * 100) / 100,
+    deliveredAmount: Math.round(s.deliveredAmount * 100) / 100,
+    pendingAmount: Math.round(s.pendingAmount * 100) / 100,
     avgNegotiatedPrice:
       Math.round(
         (s.avgNegotiatedPrice.sum / s.avgNegotiatedPrice.count) * 100,
       ) / 100,
   }));
 
-  results.sort((a, b) => b.totalAmount - a.totalAmount);
+  results.sort((a, b) => b.deliveredAmount - a.deliveredAmount);
 
   const supplyByOrigin = {};
   store.supplies.forEach((s) => {
     if (!supplyByOrigin[s.origin])
-      supplyByOrigin[s.origin] = { totalQty: 0, activeQty: 0 };
-    supplyByOrigin[s.origin].totalQty += s.availableQty;
+      supplyByOrigin[s.origin] = { totalQty: 0, activeQty: 0, lockedQty: 0 };
+    supplyByOrigin[s.origin].totalQty += s.availableQty + s.lockedQty;
+    supplyByOrigin[s.origin].lockedQty += s.lockedQty;
     if (s.status === "active")
       supplyByOrigin[s.origin].activeQty += s.availableQty;
   });

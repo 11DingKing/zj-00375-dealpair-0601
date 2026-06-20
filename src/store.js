@@ -29,6 +29,7 @@ function createSupply({
     specification,
     price,
     availableQty,
+    lockedQty: 0,
     status: "active",
     createdAt: now(),
   };
@@ -248,6 +249,7 @@ function seed() {
   o1.status = "partial_delivery";
   o1.remainingQty = 2000;
   s1.availableQty = 3000;
+  s1.lockedQty = 2000;
   d1.status = "closed";
 
   createNegotiation({
@@ -314,6 +316,7 @@ function seed() {
   o2.status = "deposit_paid";
   o2.remainingQty = 3000;
   s2.availableQty = 2000;
+  s2.lockedQty = 3000;
   d2.status = "closed";
 
   createNegotiation({
@@ -364,6 +367,7 @@ function seed() {
   });
   o3.status = "pending_confirm";
   s4.availableQty = 2000;
+  s4.lockedQty = 8000;
   d3.status = "closed";
 
   createNegotiation({
@@ -406,6 +410,7 @@ function seed() {
   });
   o4.status = "pending_confirm";
   s5.availableQty = 500;
+  s5.lockedQty = 1000;
   d4.status = "closed";
 
   createNegotiation({
