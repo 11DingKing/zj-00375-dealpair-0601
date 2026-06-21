@@ -25,17 +25,91 @@ router.get("/:id", (req, res) => {
   const order = store.orders.find((o) => o.id === req.params.id);
   if (!order) return res.status(404).json({ error: "订单不存在" });
 
-  const orderNegotiations = store.negotiations.filter(
-    (n) => n.orderId === order.id,
-  );
+  const orderNegotiations = store.negotiations
+    .filter(
+      (n) =>
+        n.orderId === order.id || n.sessionId === order.negotiationSessionId,
+    )
+    .sort((a, b) => a.round - b.round);
   const orderDeliveries = store.deliveries.filter(
     (d) => d.orderId === order.id,
   );
   const orderRatings = store.ratings.filter((r) => r.orderId === order.id);
+  const session = order.negotiationSessionId
+    ? store.negotiationSessions.find(
+        (ns) => ns.id === order.negotiationSessionId,
+      )
+    : null;
+  const supply = store.supplies.find((s) => s.id === order.supplyId);
+  const demand = order.demandId
+    ? store.demands.find((d) => d.id === order.demandId)
+    : null;
+
+  const negotiationTimeline = orderNegotiations.map((r) => {
+    let actionLabel;
+    switch (r.status) {
+      case "accepted":
+        actionLabel = r.confirmedRound ? "确认成交" : "接受报价";
+        break;
+      case "rejected":
+        actionLabel = "拒绝报价";
+        break;
+      case "countered":
+        actionLabel = "给出新报价";
+        break;
+      case "expired":
+        actionLabel = "报价已过期";
+        break;
+      case "pending":
+      default:
+        actionLabel = "提出报价（待回应）";
+    }
+    return {
+      round: r.round,
+      actor: r.proposedBy,
+      actorLabel:
+        r.proposedBy === "merchant"
+          ? "供应商"
+          : r.proposedBy === "buyer"
+            ? "采购商"
+            : "系统",
+      action: actionLabel,
+      price: r.proposedPrice,
+      quantity: r.quantity,
+      validUntil: r.validUntil,
+      note: r.note,
+      status: r.status,
+      timestamp: r.createdAt,
+      respondedAt: r.respondedAt,
+      confirmed: r.confirmedRound,
+      discountVsInitial:
+        order.initialSupplyPrice && order.initialSupplyPrice > 0
+          ? Math.round((r.proposedPrice / order.initialSupplyPrice) * 10000) /
+            10000
+          : null,
+    };
+  });
+
+  const confirmedRound = orderNegotiations.find((r) => r.confirmedRound);
 
   res.json({
     ...order,
+    supply,
+    demand,
+    negotiationSession: session,
     negotiations: orderNegotiations,
+    negotiationTimeline,
+    negotiationSummary: {
+      totalRounds: orderNegotiations.length,
+      initialSupplyPrice: order.initialSupplyPrice,
+      finalNegotiatedPrice: order.negotiatedPrice,
+      finalDiscount: order.finalDiscount,
+      finalDiscountPct: order.finalDiscount
+        ? Math.round((1 - order.finalDiscount) * 10000) / 100
+        : 0,
+      confirmedAt: confirmedRound ? confirmedRound.respondedAt : null,
+      initiatedBy: session ? session.initiatedBy : null,
+    },
     deliveries: orderDeliveries,
     ratings: orderRatings,
   });
@@ -74,6 +148,15 @@ router.put("/:id/status", (req, res) => {
       supply.availableQty += order.remainingQty;
       if (supply.status === "closed") supply.status = "active";
     }
+    if (order.negotiationSessionId) {
+      const session = store.negotiationSessions.find(
+        (ns) => ns.id === order.negotiationSessionId,
+      );
+      if (session && session.status !== "completed") {
+        session.status = "cancelled";
+        session.closedAt = store.now();
+      }
+    }
   }
 
   order.status = status;
@@ -101,7 +184,7 @@ router.post("/:id/deposit", (req, res) => {
 });
 
 router.post("/:id/negotiate", (req, res) => {
-  const { proposedBy, proposedPrice, quantity, note } = req.body;
+  const { proposedBy, proposedPrice, quantity, note, validUntil } = req.body;
   if (!proposedBy || !["merchant", "buyer"].includes(proposedBy)) {
     return res
       .status(400)
@@ -117,27 +200,307 @@ router.post("/:id/negotiate", (req, res) => {
     return res.status(400).json({ error: "当前订单状态不允许议价" });
   }
 
+  const sessionId = order.negotiationSessionId;
   const orderNegotiations = store.negotiations.filter(
-    (n) => n.orderId === order.id,
+    (n) => n.sessionId === sessionId || n.orderId === order.id,
   );
+
+  const prevRound =
+    orderNegotiations.length > 0
+      ? orderNegotiations.reduce(
+          (max, n) => (n.round > max.round ? n : max),
+          orderNegotiations[0],
+        )
+      : null;
+
+  if (prevRound && prevRound.status === "pending") {
+    if (prevRound.proposedBy !== proposedBy) {
+      prevRound.status = "countered";
+      prevRound.respondedAt = store.now();
+    }
+  }
+
   const nextRound =
     orderNegotiations.length > 0
       ? Math.max(...orderNegotiations.map((n) => n.round)) + 1
       : 1;
 
   const neg = store.createNegotiation({
+    sessionId,
     orderId: order.id,
     round: nextRound,
     proposedBy,
     proposedPrice,
     quantity: quantity || order.totalQty,
+    validUntil,
     note: note || "",
+    status: "pending",
   });
 
   order.negotiatedPrice = proposedPrice;
+  order.finalDiscount =
+    order.initialSupplyPrice && order.initialSupplyPrice > 0
+      ? Math.round((proposedPrice / order.initialSupplyPrice) * 10000) / 10000
+      : 1;
   order.updatedAt = store.now();
 
+  if (sessionId) {
+    const session = store.negotiationSessions.find((ns) => ns.id === sessionId);
+    if (session) {
+      session.finalPrice = proposedPrice;
+      session.finalQty = quantity || order.totalQty;
+    }
+  }
+
   res.status(201).json(neg);
+});
+
+router.post("/sessions/:sessionId/respond", (req, res) => {
+  const { action, respondedBy, proposedPrice, quantity, note, validUntil } =
+    req.body;
+
+  if (!respondedBy || !["merchant", "buyer"].includes(respondedBy)) {
+    return res
+      .status(400)
+      .json({ error: "respondedBy 必须为 merchant 或 buyer" });
+  }
+  if (!action || !["accept", "reject", "counter"].includes(action)) {
+    return res
+      .status(400)
+      .json({ error: "action 必须为 accept、reject 或 counter" });
+  }
+
+  const session = store.negotiationSessions.find(
+    (ns) => ns.id === req.params.sessionId,
+  );
+  if (!session) return res.status(404).json({ error: "议价会话不存在" });
+  if (session.status !== "in_progress") {
+    return res.status(400).json({
+      error: `议价会话当前状态为 ${session.status}，不允许回应`,
+    });
+  }
+
+  const sessionRounds = store.negotiations.filter(
+    (n) => n.sessionId === session.id,
+  );
+  if (sessionRounds.length === 0) {
+    return res.status(400).json({ error: "议价会话中没有待回应的报价" });
+  }
+
+  const pendingRound = sessionRounds.find((r) => r.status === "pending");
+  if (!pendingRound) {
+    return res.status(400).json({ error: "没有待回应的报价轮次" });
+  }
+
+  if (pendingRound.proposedBy === respondedBy) {
+    return res.status(400).json({ error: "不能回应自己发出的报价" });
+  }
+
+  const nextRoundNum = Math.max(...sessionRounds.map((r) => r.round)) + 1;
+
+  let createdOrder = null;
+
+  if (action === "accept") {
+    pendingRound.status = "accepted";
+    pendingRound.respondedAt = store.now();
+    pendingRound.confirmedRound = true;
+
+    const supply = store.supplies.find((s) => s.id === session.supplyId);
+    if (!supply) return res.status(404).json({ error: "关联货源不存在" });
+    if (supply.status !== "active" && !supply.lockedQty) {
+      return res.status(400).json({ error: "货源已关闭" });
+    }
+
+    const agreedQty = pendingRound.quantity;
+    if (!session.orderId) {
+      if (agreedQty > supply.availableQty) {
+        return res.status(400).json({
+          error: `可供量不足: 货源可供 ${supply.availableQty}，成交请求 ${agreedQty}`,
+          availableQty: supply.availableQty,
+        });
+      }
+
+      const lockResult = store.lockSupplyForOrder(session.supplyId, agreedQty);
+      if (!lockResult.success) {
+        return res.status(400).json(lockResult);
+      }
+
+      if (session.demandId) {
+        const demand = store.demands.find((d) => d.id === session.demandId);
+        if (demand) demand.status = "closed";
+      }
+
+      createdOrder = store.createOrder({
+        supplyId: session.supplyId,
+        demandId: session.demandId,
+        negotiationSessionId: session.id,
+        merchantId: session.merchantId,
+        merchantName: session.merchantName,
+        buyerId: session.buyerId,
+        buyerName: session.buyerName,
+        category: session.category,
+        origin: session.origin,
+        specification: session.specification,
+        negotiatedPrice: pendingRound.proposedPrice,
+        totalQty: lockResult.actualQty,
+        initialSupplyPrice: supply.price,
+      });
+
+      session.orderId = createdOrder.id;
+    } else {
+      const order = store.orders.find((o) => o.id === session.orderId);
+      if (order) {
+        order.negotiatedPrice = pendingRound.proposedPrice;
+        order.finalDiscount =
+          supply.price && supply.price > 0
+            ? Math.round((pendingRound.proposedPrice / supply.price) * 10000) /
+              10000
+            : 1;
+        order.updatedAt = store.now();
+      }
+    }
+
+    session.status = "completed";
+    session.finalPrice = pendingRound.proposedPrice;
+    session.finalQty = pendingRound.quantity;
+    session.closedAt = store.now();
+
+    res.status(200).json({
+      message: "报价已接受，订单已生成并锁定货源",
+      acceptedRound: pendingRound,
+      session,
+      order: createdOrder || store.orders.find((o) => o.id === session.orderId),
+    });
+  } else if (action === "reject") {
+    pendingRound.status = "rejected";
+    pendingRound.respondedAt = store.now();
+
+    const rejectionNote = note || "拒绝该报价";
+    store.createNegotiation({
+      sessionId: session.id,
+      orderId: session.orderId,
+      round: nextRoundNum,
+      proposedBy: respondedBy,
+      proposedPrice: pendingRound.proposedPrice,
+      quantity: pendingRound.quantity,
+      validUntil: store.addDays(store.now(), 3),
+      note: `[拒绝上一轮报价] ${rejectionNote}`,
+      status: "pending",
+    });
+
+    res.status(200).json({
+      message: "已拒绝报价，议价继续",
+      rejectedRound: pendingRound,
+      rejectionRound: store.negotiations.find(
+        (n) => n.sessionId === session.id && n.round === nextRoundNum,
+      ),
+      session,
+    });
+  } else {
+    if (proposedPrice == null || proposedPrice <= 0) {
+      return res
+        .status(400)
+        .json({ error: "给出新报价必须指定 proposedPrice" });
+    }
+    const counterQty = quantity || pendingRound.quantity;
+    if (counterQty <= 0) {
+      return res.status(400).json({ error: "数量必须大于0" });
+    }
+
+    pendingRound.status = "countered";
+    pendingRound.respondedAt = store.now();
+
+    const newRound = store.createNegotiation({
+      sessionId: session.id,
+      orderId: session.orderId,
+      round: nextRoundNum,
+      proposedBy: respondedBy,
+      proposedPrice,
+      quantity: counterQty,
+      validUntil,
+      note: note || "",
+      status: "pending",
+    });
+
+    if (session.orderId) {
+      const order = store.orders.find((o) => o.id === session.orderId);
+      if (order) {
+        order.negotiatedPrice = proposedPrice;
+        const supply = store.supplies.find((s) => s.id === session.supplyId);
+        order.finalDiscount =
+          supply && supply.price && supply.price > 0
+            ? Math.round((proposedPrice / supply.price) * 10000) / 10000
+            : 1;
+        order.updatedAt = store.now();
+      }
+    }
+    session.finalPrice = proposedPrice;
+    session.finalQty = counterQty;
+
+    res.status(201).json({
+      message: "已给出新报价，等待对方回应",
+      counteredRound: pendingRound,
+      newRound,
+      session,
+    });
+  }
+});
+
+router.post("/sessions/:sessionId/cancel", (req, res) => {
+  const { cancelledBy, reason } = req.body;
+
+  const session = store.negotiationSessions.find(
+    (ns) => ns.id === req.params.sessionId,
+  );
+  if (!session) return res.status(404).json({ error: "议价会话不存在" });
+  if (session.status !== "in_progress") {
+    return res.status(400).json({
+      error: `议价会话当前状态为 ${session.status}，无法取消`,
+    });
+  }
+
+  session.status = "cancelled";
+  session.closedAt = store.now();
+
+  if (session.orderId) {
+    const order = store.orders.find((o) => o.id === session.orderId);
+    if (order && order.status === "pending_confirm") {
+      const supply = store.supplies.find((s) => s.id === order.supplyId);
+      if (supply) {
+        supply.lockedQty -= order.remainingQty;
+        supply.availableQty += order.remainingQty;
+        if (supply.status === "closed") supply.status = "active";
+      }
+      order.status = "cancelled";
+      order.updatedAt = store.now();
+    }
+  }
+
+  const sessionRounds = store.negotiations.filter(
+    (n) => n.sessionId === session.id,
+  );
+  const nextRoundNum =
+    sessionRounds.length > 0
+      ? Math.max(...sessionRounds.map((r) => r.round)) + 1
+      : 1;
+
+  store.createNegotiation({
+    sessionId: session.id,
+    orderId: session.orderId,
+    round: nextRoundNum,
+    proposedBy: cancelledBy || "system",
+    proposedPrice: session.finalPrice || 0,
+    quantity: session.finalQty || 0,
+    validUntil: store.now(),
+    note: `[议价会话取消] ${reason || "未提供原因"}`,
+    status: "rejected",
+    respondedAt: store.now(),
+  });
+
+  res.json({
+    message: "议价会话已取消",
+    session,
+  });
 });
 
 router.post("/:id/deliver", (req, res) => {

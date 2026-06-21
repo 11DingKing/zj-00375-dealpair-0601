@@ -22,24 +22,72 @@ router.get("/overview", (req, res) => {
     0,
   );
 
-  const orderNegotiationCounts = store.negotiations.reduce((acc, n) => {
-    acc[n.orderId] = (acc[n.orderId] || 0) + 1;
-    return acc;
-  }, {});
+  const sessionRoundsMap = {};
+  store.negotiations.forEach((n) => {
+    if (n.sessionId) {
+      if (!sessionRoundsMap[n.sessionId]) sessionRoundsMap[n.sessionId] = 0;
+      sessionRoundsMap[n.sessionId]++;
+    }
+  });
 
-  const ordersWithNeg = Object.keys(orderNegotiationCounts);
+  const ordersWithNeg = activeOrders.filter(
+    (o) => o.negotiationSessionId && sessionRoundsMap[o.negotiationSessionId],
+  );
+  const totalNegotiationRounds = ordersWithNeg.reduce(
+    (sum, o) => sum + (sessionRoundsMap[o.negotiationSessionId] || 0),
+    0,
+  );
   const avgNegotiationRounds =
     ordersWithNeg.length > 0
-      ? ordersWithNeg.reduce(
-          (sum, oid) => sum + orderNegotiationCounts[oid],
-          0,
-        ) / ordersWithNeg.length
+      ? totalNegotiationRounds / ordersWithNeg.length
       : 0;
 
-  const allNegRounds = ordersWithNeg.map((oid) => ({
-    orderId: oid,
-    rounds: orderNegotiationCounts[oid],
-  }));
+  const completedOrdersWithDiscount = activeOrders.filter(
+    (o) => o.initialSupplyPrice && o.initialSupplyPrice > 0,
+  );
+  const totalDiscountRatio = completedOrdersWithDiscount.reduce(
+    (sum, o) => sum + (o.finalDiscount || 1),
+    0,
+  );
+  const avgFinalDiscount =
+    completedOrdersWithDiscount.length > 0
+      ? totalDiscountRatio / completedOrdersWithDiscount.length
+      : 1;
+  const avgFinalDiscountPct = (1 - avgFinalDiscount) * 100;
+
+  const totalSavingAmount = completedOrdersWithDiscount.reduce((sum, o) => {
+    const original = o.totalQty * (o.initialSupplyPrice || o.negotiatedPrice);
+    const actual = o.totalQty * o.negotiatedPrice;
+    return sum + (original - actual);
+  }, 0);
+
+  const orderNegotiationDetails = activeOrders
+    .filter((o) => o.negotiationSessionId)
+    .map((o) => ({
+      orderId: o.id,
+      sessionId: o.negotiationSessionId,
+      category: o.category,
+      rounds: sessionRoundsMap[o.negotiationSessionId] || 0,
+      initialSupplyPrice: o.initialSupplyPrice,
+      finalPrice: o.negotiatedPrice,
+      finalDiscount: o.finalDiscount,
+      finalDiscountPct: o.finalDiscount
+        ? Math.round((1 - o.finalDiscount) * 10000) / 100
+        : 0,
+      savingAmount:
+        o.initialSupplyPrice && o.initialSupplyPrice > 0
+          ? Math.round(
+              o.totalQty * (o.initialSupplyPrice - o.negotiatedPrice) * 100,
+            ) / 100
+          : 0,
+      status: o.status,
+    }));
+
+  const sessionStatusStats = {};
+  store.negotiationSessions.forEach((ns) => {
+    if (!sessionStatusStats[ns.status]) sessionStatusStats[ns.status] = 0;
+    sessionStatusStats[ns.status]++;
+  });
 
   const originStats = {};
   store.orders.forEach((o) => {
@@ -52,6 +100,8 @@ router.get("/overview", (req, res) => {
         contractedAmount: 0,
         deliveredAmount: 0,
         pendingAmount: 0,
+        avgNegotiationRounds: { sum: 0, count: 0 },
+        avgFinalDiscount: { sum: 0, count: 0 },
       };
     }
     originStats[o.origin].orderCount += 1;
@@ -65,14 +115,45 @@ router.get("/overview", (req, res) => {
       Math.round(orderDelivered * 100) / 100;
     originStats[o.origin].pendingAmount +=
       Math.round((orderContracted - orderDelivered) * 100) / 100;
+    if (o.negotiationSessionId && sessionRoundsMap[o.negotiationSessionId]) {
+      originStats[o.origin].avgNegotiationRounds.sum +=
+        sessionRoundsMap[o.negotiationSessionId];
+      originStats[o.origin].avgNegotiationRounds.count += 1;
+    }
+    if (o.finalDiscount != null) {
+      originStats[o.origin].avgFinalDiscount.sum += o.finalDiscount;
+      originStats[o.origin].avgFinalDiscount.count += 1;
+    }
   });
 
-  const originPopularity = Object.values(originStats).sort(
-    (a, b) => b.deliveredAmount - a.deliveredAmount,
-  );
+  const originPopularity = Object.values(originStats)
+    .map((s) => ({
+      ...s,
+      avgNegotiationRounds:
+        s.avgNegotiationRounds.count > 0
+          ? Math.round(
+              (s.avgNegotiationRounds.sum / s.avgNegotiationRounds.count) * 100,
+            ) / 100
+          : 0,
+      avgFinalDiscount:
+        s.avgFinalDiscount.count > 0
+          ? Math.round(
+              (s.avgFinalDiscount.sum / s.avgFinalDiscount.count) * 10000,
+            ) / 10000
+          : 1,
+      avgFinalDiscountPct:
+        s.avgFinalDiscount.count > 0
+          ? Math.round(
+              (1 - s.avgFinalDiscount.sum / s.avgFinalDiscount.count) * 10000,
+            ) / 100
+          : 0,
+    }))
+    .sort((a, b) => b.deliveredAmount - a.deliveredAmount);
 
   res.json({
     totalOrders: store.orders.length,
+    totalNegotiationSessions: store.negotiationSessions.length,
+    negotiationSessionStatus: sessionStatusStats,
     ordersByStatus: {
       pending_confirm: store.orders.filter(
         (o) => o.status === "pending_confirm",
@@ -89,8 +170,18 @@ router.get("/overview", (req, res) => {
     deliveredAmount: Math.round(deliveredAmount * 100) / 100,
     pendingAmount: Math.round(pendingAmount * 100) / 100,
     totalDepositAmount: Math.round(depositAmount * 100) / 100,
-    avgNegotiationRounds: Math.round(avgNegotiationRounds * 100) / 100,
-    negotiationDetails: allNegRounds,
+    negotiationStats: {
+      avgNegotiationRounds: Math.round(avgNegotiationRounds * 100) / 100,
+      totalNegotiatedOrders: ordersWithNeg.length,
+      totalNegotiationRounds,
+    },
+    discountStats: {
+      avgFinalDiscount: Math.round(avgFinalDiscount * 10000) / 10000,
+      avgFinalDiscountPct: Math.round(avgFinalDiscountPct * 100) / 100,
+      ordersWithDiscount: completedOrdersWithDiscount.length,
+      totalSavingAmount: Math.round(totalSavingAmount * 100) / 100,
+    },
+    orderNegotiationDetails,
     originPopularity,
   });
 });
@@ -114,21 +205,35 @@ router.get("/amount", (req, res) => {
 
   const pendingAmount = contractedAmount - deliveredAmount;
 
-  const orderAmount = filtered.map((o) => ({
-    orderId: o.id,
-    category: o.category,
-    origin: o.origin,
-    negotiatedPrice: o.negotiatedPrice,
-    totalQty: o.totalQty,
-    deliveredQty: o.totalQty - o.remainingQty,
-    remainingQty: o.remainingQty,
-    contractedAmount: Math.round(o.totalQty * o.negotiatedPrice * 100) / 100,
-    deliveredAmount:
-      Math.round((o.totalQty - o.remainingQty) * o.negotiatedPrice * 100) / 100,
-    pendingAmount: Math.round(o.remainingQty * o.negotiatedPrice * 100) / 100,
-    depositAmount: o.depositAmount,
-    status: o.status,
-  }));
+  const orderAmount = filtered.map((o) => {
+    const rounds = o.negotiationSessionId
+      ? store.negotiations.filter((n) => n.sessionId === o.negotiationSessionId)
+          .length
+      : 0;
+    return {
+      orderId: o.id,
+      negotiationSessionId: o.negotiationSessionId,
+      category: o.category,
+      origin: o.origin,
+      initialSupplyPrice: o.initialSupplyPrice,
+      negotiatedPrice: o.negotiatedPrice,
+      finalDiscount: o.finalDiscount,
+      finalDiscountPct: o.finalDiscount
+        ? Math.round((1 - o.finalDiscount) * 10000) / 100
+        : 0,
+      negotiationRounds: rounds,
+      totalQty: o.totalQty,
+      deliveredQty: o.totalQty - o.remainingQty,
+      remainingQty: o.remainingQty,
+      contractedAmount: Math.round(o.totalQty * o.negotiatedPrice * 100) / 100,
+      deliveredAmount:
+        Math.round((o.totalQty - o.remainingQty) * o.negotiatedPrice * 100) /
+        100,
+      pendingAmount: Math.round(o.remainingQty * o.negotiatedPrice * 100) / 100,
+      depositAmount: o.depositAmount,
+      status: o.status,
+    };
+  });
 
   res.json({
     contractedAmount: Math.round(contractedAmount * 100) / 100,
@@ -140,28 +245,109 @@ router.get("/amount", (req, res) => {
 });
 
 router.get("/negotiation-rounds", (req, res) => {
-  const orderId = req.query.orderId;
-  let negs = store.negotiations;
-  if (orderId) negs = negs.filter((n) => n.orderId === orderId);
+  const { sessionId, orderId, category, status } = req.query;
 
-  const byOrder = {};
-  negs.forEach((n) => {
-    if (!byOrder[n.orderId]) byOrder[n.orderId] = [];
-    byOrder[n.orderId].push(n);
-  });
+  let targetSessions = store.negotiationSessions;
+  if (category)
+    targetSessions = targetSessions.filter((ns) => ns.category === category);
+  if (status)
+    targetSessions = targetSessions.filter((ns) => ns.status === status);
+  if (sessionId)
+    targetSessions = targetSessions.filter((ns) => ns.id === sessionId);
+  if (orderId)
+    targetSessions = targetSessions.filter((ns) => ns.orderId === orderId);
 
-  const results = Object.entries(byOrder).map(([oid, rounds]) => ({
-    orderId: oid,
-    rounds: rounds.sort((a, b) => a.round - b.round),
-    totalRounds: rounds.length,
-  }));
+  const results = targetSessions
+    .map((ns) => {
+      const rounds = store.negotiations
+        .filter((n) => n.sessionId === ns.id)
+        .sort((a, b) => a.round - b.round);
+      const order = ns.orderId
+        ? store.orders.find((o) => o.id === ns.orderId)
+        : null;
+      const supply = store.supplies.find((s) => s.id === ns.supplyId);
+      return {
+        sessionId: ns.id,
+        orderId: ns.orderId,
+        supplyId: ns.supplyId,
+        demandId: ns.demandId,
+        category: ns.category,
+        initiatedBy: ns.initiatedBy,
+        status: ns.status,
+        initialSupplyPrice: supply ? supply.price : null,
+        finalPrice: ns.finalPrice,
+        finalQty: ns.finalQty,
+        finalDiscount:
+          supply && supply.price > 0 && ns.finalPrice
+            ? Math.round((ns.finalPrice / supply.price) * 10000) / 10000
+            : null,
+        finalDiscountPct:
+          supply && supply.price > 0 && ns.finalPrice
+            ? Math.round((1 - ns.finalPrice / supply.price) * 10000) / 100
+            : null,
+        orderStatus: order ? order.status : null,
+        rounds,
+        totalRounds: rounds.length,
+        timeline: rounds.map((r) => ({
+          round: r.round,
+          actor: r.proposedBy,
+          action:
+            r.status === "accepted"
+              ? r.confirmedRound
+                ? "确认成交"
+                : "接受报价"
+              : r.status === "rejected"
+                ? "拒绝报价"
+                : r.status === "countered"
+                  ? "给出新报价"
+                  : "提出报价（待回应）",
+          price: r.proposedPrice,
+          quantity: r.quantity,
+          validUntil: r.validUntil,
+          note: r.note,
+          timestamp: r.createdAt,
+          confirmed: r.confirmedRound,
+        })),
+        createdAt: ns.createdAt,
+        closedAt: ns.closedAt,
+      };
+    })
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
-  const totalRounds = negs.length;
+  const totalRounds = results.reduce((sum, r) => sum + r.totalRounds, 0);
   const avgRounds = results.length > 0 ? totalRounds / results.length : 0;
+
+  const completedSessions = results.filter(
+    (r) => r.status === "completed" && r.finalDiscount != null,
+  );
+  const avgFinalDiscount =
+    completedSessions.length > 0
+      ? completedSessions.reduce((sum, r) => sum + r.finalDiscount, 0) /
+        completedSessions.length
+      : 1;
+
+  const roundsDistribution = {};
+  results.forEach((r) => {
+    const bucket =
+      r.totalRounds <= 2
+        ? "1-2轮"
+        : r.totalRounds <= 4
+          ? "3-4轮"
+          : r.totalRounds <= 6
+            ? "5-6轮"
+            : "7轮以上";
+    if (!roundsDistribution[bucket]) roundsDistribution[bucket] = 0;
+    roundsDistribution[bucket]++;
+  });
 
   res.json({
     avgNegotiationRounds: Math.round(avgRounds * 100) / 100,
-    orders: results,
+    totalSessions: results.length,
+    totalRounds,
+    avgFinalDiscount: Math.round(avgFinalDiscount * 10000) / 10000,
+    avgFinalDiscountPct: Math.round((1 - avgFinalDiscount) * 10000) / 100,
+    roundsDistribution,
+    sessions: results,
   });
 });
 
@@ -179,6 +365,9 @@ router.get("/origin-popularity", (req, res) => {
         deliveredAmount: 0,
         pendingAmount: 0,
         avgNegotiatedPrice: { sum: 0, count: 0 },
+        avgNegotiationRounds: { sum: 0, count: 0 },
+        avgFinalDiscount: { sum: 0, count: 0 },
+        totalSavingAmount: 0,
       };
     }
     const stat = originStats[o.origin];
@@ -195,6 +384,25 @@ router.get("/origin-popularity", (req, res) => {
       Math.round((orderContracted - orderDelivered) * 100) / 100;
     stat.avgNegotiatedPrice.sum += o.negotiatedPrice;
     stat.avgNegotiatedPrice.count += 1;
+    if (o.negotiationSessionId) {
+      const rounds = store.negotiations.filter(
+        (n) => n.sessionId === o.negotiationSessionId,
+      ).length;
+      if (rounds > 0) {
+        stat.avgNegotiationRounds.sum += rounds;
+        stat.avgNegotiationRounds.count += 1;
+      }
+    }
+    if (o.finalDiscount != null) {
+      stat.avgFinalDiscount.sum += o.finalDiscount;
+      stat.avgFinalDiscount.count += 1;
+      if (o.initialSupplyPrice && o.initialSupplyPrice > 0) {
+        stat.totalSavingAmount +=
+          Math.round(
+            o.totalQty * (o.initialSupplyPrice - o.negotiatedPrice) * 100,
+          ) / 100;
+      }
+    }
   });
 
   const results = Object.values(originStats).map((s) => ({
@@ -210,6 +418,25 @@ router.get("/origin-popularity", (req, res) => {
       Math.round(
         (s.avgNegotiatedPrice.sum / s.avgNegotiatedPrice.count) * 100,
       ) / 100,
+    avgNegotiationRounds:
+      s.avgNegotiationRounds.count > 0
+        ? Math.round(
+            (s.avgNegotiationRounds.sum / s.avgNegotiationRounds.count) * 100,
+          ) / 100
+        : 0,
+    avgFinalDiscount:
+      s.avgFinalDiscount.count > 0
+        ? Math.round(
+            (s.avgFinalDiscount.sum / s.avgFinalDiscount.count) * 10000,
+          ) / 10000
+        : 1,
+    avgFinalDiscountPct:
+      s.avgFinalDiscount.count > 0
+        ? Math.round(
+            (1 - s.avgFinalDiscount.sum / s.avgFinalDiscount.count) * 10000,
+          ) / 100
+        : 0,
+    totalSavingAmount: Math.round(s.totalSavingAmount * 100) / 100,
   }));
 
   results.sort((a, b) => b.deliveredAmount - a.deliveredAmount);
