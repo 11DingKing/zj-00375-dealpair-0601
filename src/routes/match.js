@@ -17,6 +17,31 @@ router.get("/supply/:supplyId", (req, res) => {
     (ns) => ns.supplyId === supply.id && ns.status === "in_progress",
   );
 
+  const supplyMerchantQuality = store.getMerchantQualityStats(
+    supply.merchantId,
+    5,
+  );
+  const originQuality = store.getOriginQualityStats(supply.origin, 5);
+  const supplyMerchantOrders = store.orders.filter(
+    (o) => o.merchantId === supply.merchantId && o.status !== "cancelled",
+  );
+  const deliveredAmount = supplyMerchantOrders.reduce(
+    (sum, o) => sum + (o.totalQty - o.remainingQty) * o.negotiatedPrice,
+    0,
+  );
+  const avgDiscount =
+    supplyMerchantOrders.length > 0
+      ? supplyMerchantOrders.reduce((s, o) => s + (o.finalDiscount || 1), 0) /
+        supplyMerchantOrders.length
+      : 1;
+  const supplyPopularity = store.calcPopularityScore({
+    deliveredAmount,
+    avgOverallScore: supplyMerchantQuality
+      ? supplyMerchantQuality.avgOverallScore
+      : null,
+    avgDiscount,
+  });
+
   const results = matched.map((d) => {
     const priceDiff = d.targetPrice - supply.price;
     const fitQty = Math.min(d.quantity, supply.availableQty);
@@ -43,6 +68,29 @@ router.get("/supply/:supplyId", (req, res) => {
 
   res.json({
     supply,
+    supplyMeta: {
+      merchantQuality: supplyMerchantQuality || null,
+      originQuality: originQuality || null,
+      popularityScore: supplyPopularity,
+      risk:
+        supplyMerchantQuality && supplyMerchantQuality.highLossRisk
+          ? {
+              level: "high",
+              alert: `⚠️ 该货源供应商（${supply.merchantName}）最近 ${supplyMerchantQuality.consecutiveHighLossCount} 批损耗率连续高于8%，建议撮合前确认整改情况`,
+              consecutiveHighLossCount:
+                supplyMerchantQuality.consecutiveHighLossCount,
+              recentLossRates: supplyMerchantQuality.recentLossRates,
+            }
+          : supplyMerchantQuality &&
+              supplyMerchantQuality.consecutiveHighLossCount > 0
+            ? {
+                level: "watch",
+                alert: `ℹ️ 该货源供应商（${supply.merchantName}）最近 ${supplyMerchantQuality.consecutiveHighLossCount} 批损耗率偏高，撮合时注意观察`,
+                consecutiveHighLossCount:
+                  supplyMerchantQuality.consecutiveHighLossCount,
+              }
+            : { level: "normal" },
+    },
     matches: results,
     totalMatches: results.length,
     activeNegotiationSessions: activeSessions,
@@ -74,6 +122,48 @@ router.get("/demand/:demandId", (req, res) => {
       ? store.negotiations.filter((n) => n.sessionId === existingSession.id)
           .length
       : 0;
+
+    const merchantQuality = store.getMerchantQualityStats(s.merchantId, 5);
+    const originQuality = store.getOriginQualityStats(s.origin, 5);
+    const merchantOrders = store.orders.filter(
+      (o) => o.merchantId === s.merchantId && o.status !== "cancelled",
+    );
+    const deliveredAmount = merchantOrders.reduce(
+      (sum, o) => sum + (o.totalQty - o.remainingQty) * o.negotiatedPrice,
+      0,
+    );
+    const avgDiscount =
+      merchantOrders.length > 0
+        ? merchantOrders.reduce((su, o) => su + (o.finalDiscount || 1), 0) /
+          merchantOrders.length
+        : 1;
+    const popularityScore = store.calcPopularityScore({
+      deliveredAmount,
+      avgOverallScore: merchantQuality ? merchantQuality.avgOverallScore : null,
+      avgDiscount,
+    });
+
+    let risk;
+    if (merchantQuality && merchantQuality.highLossRisk) {
+      risk = {
+        level: "high",
+        alert: `⚠️ 高风险：供应商（${s.merchantName}）最近 ${merchantQuality.consecutiveHighLossCount} 批损耗率连续高于8%，建议撮合前确认整改`,
+        consecutiveHighLossCount: merchantQuality.consecutiveHighLossCount,
+        recentLossRates: merchantQuality.recentLossRates,
+      };
+    } else if (
+      merchantQuality &&
+      merchantQuality.consecutiveHighLossCount > 0
+    ) {
+      risk = {
+        level: "watch",
+        alert: `ℹ️ 关注：供应商（${s.merchantName}）最近 ${merchantQuality.consecutiveHighLossCount} 批损耗率偏高`,
+        consecutiveHighLossCount: merchantQuality.consecutiveHighLossCount,
+      };
+    } else {
+      risk = { level: "normal" };
+    }
+
     return {
       supply: s,
       demandTargetPrice: demand.targetPrice,
@@ -83,15 +173,39 @@ router.get("/demand/:demandId", (req, res) => {
       fullFill: fitQty >= demand.quantity,
       existingSessionId: existingSession ? existingSession.id : null,
       negotiationRounds: sessionRounds,
+      supplyMeta: {
+        merchantQuality: merchantQuality || null,
+        originQuality: originQuality || null,
+        popularityScore,
+        risk,
+      },
     };
   });
 
-  results.sort((a, b) => Math.abs(a.priceGap) - Math.abs(b.priceGap));
+  results.sort((a, b) => {
+    const riskWeight = { high: -100, watch: -10, normal: 0 };
+    const riskDiff =
+      (riskWeight[b.supplyMeta.risk.level] || 0) -
+      (riskWeight[a.supplyMeta.risk.level] || 0);
+    if (riskDiff !== 0) return riskDiff;
+    const popularityDiff =
+      b.supplyMeta.popularityScore - a.supplyMeta.popularityScore;
+    if (Math.abs(popularityDiff) > 0.5) return popularityDiff;
+    return Math.abs(a.priceGap) - Math.abs(b.priceGap);
+  });
 
   res.json({
     demand,
     matches: results,
     totalMatches: results.length,
+    riskSummary: {
+      highRiskCount: results.filter((r) => r.supplyMeta.risk.level === "high")
+        .length,
+      watchCount: results.filter((r) => r.supplyMeta.risk.level === "watch")
+        .length,
+      normalCount: results.filter((r) => r.supplyMeta.risk.level === "normal")
+        .length,
+    },
     activeNegotiationSessions: activeSessions,
   });
 });

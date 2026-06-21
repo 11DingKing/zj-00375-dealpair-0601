@@ -35,6 +35,14 @@ router.get("/:id", (req, res) => {
     (d) => d.orderId === order.id,
   );
   const orderRatings = store.ratings.filter((r) => r.orderId === order.id);
+  const orderQualityReviews = store.qualityReviews
+    .filter((q) => q.orderId === order.id)
+    .map((q) => ({
+      ...q,
+      rectification: q.rectificationId
+        ? store.rectifications.find((r) => r.id === q.rectificationId) || null
+        : null,
+    }));
   const session = order.negotiationSessionId
     ? store.negotiationSessions.find(
         (ns) => ns.id === order.negotiationSessionId,
@@ -112,6 +120,7 @@ router.get("/:id", (req, res) => {
     },
     deliveries: orderDeliveries,
     ratings: orderRatings,
+    qualityReviews: orderQualityReviews,
   });
 });
 
@@ -598,7 +607,94 @@ router.post("/:id/rate", (req, res) => {
     comment: comment || "",
   });
 
+  if (
+    !store.qualityReviews.find((q) => q.deliveryBatchId === deliveryBatchId)
+  ) {
+    store.createQualityReview({
+      orderId: order.id,
+      deliveryBatchId,
+      buyerId: order.buyerId,
+      buyerName: order.buyerName,
+      merchantId: order.merchantId,
+      merchantName: order.merchantName,
+      category: order.category,
+      origin: order.origin,
+      appearanceScore: score,
+      sweetnessScore: score,
+      lossRate: 0.03,
+      punctualityScore: score,
+      overallScore: score,
+      problemDescription: comment || "",
+    });
+  }
+
   res.status(201).json(rating);
+});
+
+router.post("/:id/quality-review", (req, res) => {
+  const {
+    deliveryBatchId,
+    appearanceScore,
+    sweetnessScore,
+    lossRate,
+    punctualityScore,
+    overallScore,
+    problemDescription,
+  } = req.body;
+
+  if (!deliveryBatchId)
+    return res.status(400).json({ error: "缺少 deliveryBatchId" });
+  for (const [k, v] of [
+    ["appearanceScore", appearanceScore],
+    ["sweetnessScore", sweetnessScore],
+    ["punctualityScore", punctualityScore],
+  ]) {
+    if (v == null || v < 1 || v > 5) {
+      return res.status(400).json({ error: `${k} 必须在1-5之间` });
+    }
+  }
+  if (lossRate == null || isNaN(lossRate) || lossRate < 0 || lossRate > 1) {
+    return res
+      .status(400)
+      .json({ error: "lossRate 必须在 0-1 之间的小数（如 0.03=3%）" });
+  }
+
+  const order = store.orders.find((o) => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: "订单不存在" });
+
+  const delivery = store.deliveries.find(
+    (d) => d.id === deliveryBatchId && d.orderId === order.id,
+  );
+  if (!delivery) return res.status(404).json({ error: "交货批次不存在" });
+  if (delivery.status !== "received")
+    return res.status(400).json({ error: "批次未签收，无法提交回访" });
+
+  const existing = store.qualityReviews.find(
+    (q) => q.deliveryBatchId === deliveryBatchId,
+  );
+  if (existing) return res.status(400).json({ error: "该批次已提交质量回访" });
+
+  const review = store.createQualityReview({
+    orderId: order.id,
+    deliveryBatchId,
+    buyerId: order.buyerId,
+    buyerName: order.buyerName,
+    merchantId: order.merchantId,
+    merchantName: order.merchantName,
+    category: order.category,
+    origin: order.origin,
+    appearanceScore: Number(appearanceScore),
+    sweetnessScore: Number(sweetnessScore),
+    lossRate,
+    punctualityScore: Number(punctualityScore),
+    overallScore: overallScore != null ? Number(overallScore) : null,
+    problemDescription,
+  });
+
+  res.status(201).json({
+    review,
+    merchantQualityStats: store.getMerchantQualityStats(order.merchantId, 5),
+  });
 });
 
 router.post("/:id/return", (req, res) => {

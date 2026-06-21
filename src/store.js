@@ -7,6 +7,8 @@ const negotiations = [];
 const negotiationSessions = [];
 const deliveries = [];
 const ratings = [];
+const qualityReviews = [];
+const rectifications = [];
 
 function now() {
   return new Date().toISOString();
@@ -205,6 +207,207 @@ function createRating({ orderId, deliveryBatchId, score, comment }) {
   };
   ratings.push(r);
   return r;
+}
+
+function createQualityReview({
+  orderId,
+  deliveryBatchId,
+  buyerId,
+  buyerName,
+  merchantId,
+  merchantName,
+  category,
+  origin,
+  appearanceScore,
+  sweetnessScore,
+  lossRate,
+  punctualityScore,
+  overallScore,
+  problemDescription,
+}) {
+  const qr = {
+    id: uuid(),
+    orderId,
+    deliveryBatchId,
+    buyerId,
+    buyerName,
+    merchantId,
+    merchantName,
+    category,
+    origin,
+    appearanceScore,
+    sweetnessScore,
+    lossRate: Number(lossRate),
+    punctualityScore,
+    overallScore:
+      overallScore != null
+        ? overallScore
+        : calcOverallScore({
+            appearanceScore,
+            sweetnessScore,
+            lossRate,
+            punctualityScore,
+          }),
+    problemDescription: problemDescription || "",
+    rectificationId: null,
+    status: "pending_rectification",
+    createdAt: now(),
+  };
+  qualityReviews.push(qr);
+  return qr;
+}
+
+function calcOverallScore({
+  appearanceScore,
+  sweetnessScore,
+  lossRate,
+  punctualityScore,
+}) {
+  const appearance = appearanceScore != null ? Number(appearanceScore) : 3;
+  const sweetness = sweetnessScore != null ? Number(sweetnessScore) : 3;
+  const punctuality = punctualityScore != null ? Number(punctualityScore) : 3;
+  const loss = lossRate != null ? Number(lossRate) : 0;
+  const lossScore =
+    loss <= 0.02
+      ? 5
+      : loss <= 0.05
+        ? 4
+        : loss <= 0.08
+          ? 3
+          : loss <= 0.12
+            ? 2
+            : 1;
+  const weighted =
+    appearance * 0.25 +
+    sweetness * 0.25 +
+    punctuality * 0.25 +
+    lossScore * 0.25;
+  return Math.round(weighted * 100) / 100;
+}
+
+function createRectification({
+  qualityReviewId,
+  merchantId,
+  measures,
+  expectedCompletion,
+  responsiblePerson,
+}) {
+  const r = {
+    id: uuid(),
+    qualityReviewId,
+    merchantId,
+    measures: measures || "",
+    expectedCompletion: expectedCompletion || null,
+    responsiblePerson: responsiblePerson || "",
+    status: "submitted",
+    createdAt: now(),
+    updatedAt: now(),
+  };
+  rectifications.push(r);
+  const qr = qualityReviews.find((q) => q.id === qualityReviewId);
+  if (qr) {
+    qr.rectificationId = r.id;
+    qr.status = "rectified";
+  }
+  return r;
+}
+
+function getMerchantQualityStats(merchantId, recentN) {
+  const merchantReviews = qualityReviews
+    .filter((q) => q.merchantId === merchantId)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const target = recentN ? merchantReviews.slice(0, recentN) : merchantReviews;
+  if (target.length === 0) return null;
+  const avg = (arr) => {
+    const valid = arr.filter((v) => v != null && !isNaN(v));
+    if (valid.length === 0) return 0;
+    return (
+      Math.round((valid.reduce((a, b) => a + b, 0) / valid.length) * 100) / 100
+    );
+  };
+  const avgLossRate = (arr) => {
+    const valid = arr.filter((v) => v != null && !isNaN(v));
+    if (valid.length === 0) return 0;
+    return (
+      Math.round((valid.reduce((a, b) => a + b, 0) / valid.length) * 10000) /
+      10000
+    );
+  };
+  const consecutiveHighLoss = (() => {
+    let count = 0;
+    for (const r of merchantReviews) {
+      if (r.lossRate > 0.08) count += 1;
+      else break;
+    }
+    return count;
+  })();
+  return {
+    reviewCount: merchantReviews.length,
+    recentCount: target.length,
+    avgAppearanceScore: avg(target.map((r) => r.appearanceScore)),
+    avgSweetnessScore: avg(target.map((r) => r.sweetnessScore)),
+    avgLossRate: avgLossRate(target.map((r) => r.lossRate)),
+    avgPunctualityScore: avg(target.map((r) => r.punctualityScore)),
+    avgOverallScore: avg(target.map((r) => r.overallScore)),
+    consecutiveHighLossCount: consecutiveHighLoss,
+    highLossRisk: consecutiveHighLoss >= 3,
+    recentLossRates: merchantReviews.slice(0, 5).map((r) => ({
+      reviewId: r.id,
+      lossRate: r.lossRate,
+      date: r.createdAt.slice(0, 10),
+    })),
+  };
+}
+
+function getOriginQualityStats(origin, recentN) {
+  const originReviews = qualityReviews
+    .filter((q) => q.origin === origin)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const target = recentN ? originReviews.slice(0, recentN) : originReviews;
+  if (target.length === 0) return null;
+  const avg = (arr) => {
+    const valid = arr.filter((v) => v != null && !isNaN(v));
+    if (valid.length === 0) return 0;
+    return (
+      Math.round((valid.reduce((a, b) => a + b, 0) / valid.length) * 100) / 100
+    );
+  };
+  const avgLossRate = (arr) => {
+    const valid = arr.filter((v) => v != null && !isNaN(v));
+    if (valid.length === 0) return 0;
+    return (
+      Math.round((valid.reduce((a, b) => a + b, 0) / valid.length) * 10000) /
+      10000
+    );
+  };
+  return {
+    reviewCount: originReviews.length,
+    recentCount: target.length,
+    avgAppearanceScore: avg(target.map((r) => r.appearanceScore)),
+    avgSweetnessScore: avg(target.map((r) => r.sweetnessScore)),
+    avgLossRate: avgLossRate(target.map((r) => r.lossRate)),
+    avgPunctualityScore: avg(target.map((r) => r.punctualityScore)),
+    avgOverallScore: avg(target.map((r) => r.overallScore)),
+  };
+}
+
+function calcPopularityScore({
+  deliveredAmount,
+  avgOverallScore,
+  avgDiscount,
+}) {
+  const amount = deliveredAmount || 0;
+  const score = avgOverallScore != null ? Number(avgOverallScore) : 3;
+  const discount =
+    avgDiscount != null && avgDiscount > 0 ? Number(avgDiscount) : 1;
+  const normalizedAmount = amount > 0 ? Math.min(1, amount / 500000) * 50 : 0;
+  const normalizedScore = ((score - 1) / 4) * 30;
+  const normalizedDiscount = (1 - Math.min(1, Math.max(0.8, discount))) * 20;
+  return (
+    Math.round(
+      (normalizedAmount + normalizedScore + normalizedDiscount) * 100,
+    ) / 100
+  );
 }
 
 function lockSupplyForOrder(supplyId, qty) {
@@ -632,6 +835,180 @@ function seed() {
     note: "33成交不？",
     status: "pending",
   });
+
+  const dl2 = createDelivery({
+    orderId: o2.id,
+    batchQty: 3000,
+    deliveryDate: "2026-07-05",
+  });
+  dl2.status = "received";
+  s2.lockedQty = 0;
+  o2.status = "completed";
+  o2.remainingQty = 0;
+
+  const qr1 = createQualityReview({
+    orderId: o1.id,
+    deliveryBatchId: dl1.id,
+    buyerId: o1.buyerId,
+    buyerName: o1.buyerName,
+    merchantId: o1.merchantId,
+    merchantName: o1.merchantName,
+    category: o1.category,
+    origin: o1.origin,
+    appearanceScore: 4,
+    sweetnessScore: 5,
+    lossRate: 0.03,
+    punctualityScore: 5,
+    problemDescription: "个别果面有轻微碰伤，整体达标",
+  });
+  createRectification({
+    qualityReviewId: qr1.id,
+    merchantId: "M001",
+    measures: "已加强二次分拣环节，在包装箱内增加缓冲珍珠棉层，减少运输碰撞",
+    expectedCompletion: "2026-07-10",
+    responsiblePerson: "张经理",
+  });
+
+  const qr2 = createQualityReview({
+    orderId: o2.id,
+    deliveryBatchId: dl2.id,
+    buyerId: o2.buyerId,
+    buyerName: o2.buyerName,
+    merchantId: o2.merchantId,
+    merchantName: o2.merchantName,
+    category: o2.category,
+    origin: o2.origin,
+    appearanceScore: 3,
+    sweetnessScore: 4,
+    lossRate: 0.095,
+    punctualityScore: 3,
+    problemDescription: "运输途中部分苹果被压坏，到货较约定晚1天，损耗率偏高",
+  });
+
+  const o5 = createOrder({
+    supplyId: s2.id,
+    demandId: null,
+    negotiationSessionId: null,
+    merchantId: "M002",
+    merchantName: "烟台鲜果行",
+    buyerId: "B004",
+    buyerName: "惠民生鲜",
+    category: "红富士苹果",
+    origin: "山东烟台",
+    specification: "80mm果径",
+    negotiatedPrice: 4.55,
+    totalQty: 2000,
+    initialSupplyPrice: s2.price,
+  });
+  const dl_fake1 = createDelivery({
+    orderId: o5.id,
+    batchQty: 2000,
+    deliveryDate: "2026-06-10",
+  });
+  dl_fake1.status = "received";
+  o5.status = "completed";
+  o5.remainingQty = 0;
+  createQualityReview({
+    orderId: o5.id,
+    deliveryBatchId: dl_fake1.id,
+    buyerId: "B004",
+    buyerName: "惠民生鲜",
+    merchantId: "M002",
+    merchantName: "烟台鲜果行",
+    category: "红富士苹果",
+    origin: "山东烟台",
+    appearanceScore: 3,
+    sweetnessScore: 3,
+    lossRate: 0.11,
+    punctualityScore: 2,
+    problemDescription: "包装破损较多，损耗严重，到货延迟",
+  });
+
+  const o6 = createOrder({
+    supplyId: s2.id,
+    demandId: null,
+    negotiationSessionId: null,
+    merchantId: "M002",
+    merchantName: "烟台鲜果行",
+    buyerId: "B005",
+    buyerName: "果香源",
+    category: "红富士苹果",
+    origin: "山东烟台",
+    specification: "80mm果径",
+    negotiatedPrice: 4.5,
+    totalQty: 1500,
+    initialSupplyPrice: s2.price,
+  });
+  const dl_fake2 = createDelivery({
+    orderId: o6.id,
+    batchQty: 1500,
+    deliveryDate: "2026-06-15",
+  });
+  dl_fake2.status = "received";
+  o6.status = "completed";
+  o6.remainingQty = 0;
+  createQualityReview({
+    orderId: o6.id,
+    deliveryBatchId: dl_fake2.id,
+    buyerId: "B005",
+    buyerName: "果香源",
+    merchantId: "M002",
+    merchantName: "烟台鲜果行",
+    category: "红富士苹果",
+    origin: "山东烟台",
+    appearanceScore: 2,
+    sweetnessScore: 3,
+    lossRate: 0.105,
+    punctualityScore: 3,
+    problemDescription: "与上一批类似，损耗仍偏高，需整改",
+  });
+
+  const o7 = createOrder({
+    supplyId: s2.id,
+    demandId: null,
+    negotiationSessionId: null,
+    merchantId: "M002",
+    merchantName: "烟台鲜果行",
+    buyerId: "B006",
+    buyerName: "邻里优选",
+    category: "红富士苹果",
+    origin: "山东烟台",
+    specification: "80mm果径",
+    negotiatedPrice: 4.52,
+    totalQty: 1800,
+    initialSupplyPrice: s2.price,
+  });
+  const dl_fake3 = createDelivery({
+    orderId: o7.id,
+    batchQty: 1800,
+    deliveryDate: "2026-06-18",
+  });
+  dl_fake3.status = "received";
+  o7.status = "completed";
+  o7.remainingQty = 0;
+  const qr_high = createQualityReview({
+    orderId: o7.id,
+    deliveryBatchId: dl_fake3.id,
+    buyerId: "B006",
+    buyerName: "邻里优选",
+    merchantId: "M002",
+    merchantName: "烟台鲜果行",
+    category: "红富士苹果",
+    origin: "山东烟台",
+    appearanceScore: 3,
+    sweetnessScore: 3,
+    lossRate: 0.092,
+    punctualityScore: 3,
+    problemDescription: "连续3批损耗率偏高，采购商意见很大",
+  });
+  createRectification({
+    qualityReviewId: qr_high.id,
+    merchantId: "M002",
+    measures:
+      "已更换运输冷链合作方，并在产地仓库增加预冷分级线，预计下批次改善",
+    expectedCompletion: "2026-07-01",
+    responsiblePerson: "李主管",
+  });
 }
 
 module.exports = {
@@ -642,6 +1019,8 @@ module.exports = {
   negotiationSessions,
   deliveries,
   ratings,
+  qualityReviews,
+  rectifications,
   createSupply,
   createDemand,
   createOrder,
@@ -649,6 +1028,12 @@ module.exports = {
   createNegotiation,
   createDelivery,
   createRating,
+  createQualityReview,
+  createRectification,
+  getMerchantQualityStats,
+  getOriginQualityStats,
+  calcPopularityScore,
+  calcOverallScore,
   lockSupplyForOrder,
   seed,
   now,

@@ -6,6 +6,7 @@ const demandRoutes = require("./routes/demand");
 const matchRoutes = require("./routes/match");
 const orderRoutes = require("./routes/order");
 const statsRoutes = require("./routes/stats");
+const qualityReviewRoutes = require("./routes/quality-review");
 
 const app = express();
 
@@ -45,7 +46,9 @@ app.get("/", (req, res) => {
           "POST /api/orders/sessions/:sessionId/cancel (取消议价会话，回滚货源锁定)",
         deliver: "POST /api/orders/:id/deliver",
         receive: "POST /api/orders/:id/deliveries/:deliveryId/receive",
-        rate: "POST /api/orders/:id/rate",
+        qualityReview:
+          "POST /api/orders/:id/quality-review (采购商提交细化回访：外观/甜度/损耗率/准时性/问题描述)",
+        rate: "POST /api/orders/:id/rate (简单评分，兼容旧接口，自动同步生成回访)",
         return: "POST /api/orders/:id/return",
       },
       stats: {
@@ -55,7 +58,18 @@ app.get("/", (req, res) => {
         negotiationRounds:
           "GET /api/stats/negotiation-rounds (议价分析，含完整时间线、轮次分布、平均折扣)",
         originPopularity:
-          "GET /api/stats/origin-popularity (产地分析，含议价效率与折扣)",
+          "GET /api/stats/origin-popularity (产地走俏度：已纳入质量评分加权，综合成交额/评分/折扣)",
+        supplierRanking:
+          "GET /api/stats/supplier-ranking?category=&origin= (供应商走俏度榜单：综合近5批质量评分/损耗率风险，支持品类/产地过滤)",
+      },
+      qualityReviews: {
+        list: "GET /api/quality-reviews (支持 merchantId/buyerId/orderId/category/origin/status/highLoss 过滤)",
+        detail:
+          "GET /api/quality-reviews/:id (回访详情，含整改说明、关联订单/交货/供需、供应商近5批统计)",
+        rectify:
+          "PUT /api/quality-reviews/:id/rectify (供应商提交/更新整改说明：measures/expectedCompletion/responsiblePerson)",
+        supplierProfile:
+          "GET /api/quality-reviews/merchant/:merchantId/profile (供应商画像：基础数据+质量统计+走俏度+风险等级)",
       },
       negotiationModel: {
         sessionStatuses: ["in_progress", "completed", "cancelled"],
@@ -79,6 +93,7 @@ app.use("/api/demands", demandRoutes);
 app.use("/api/match", matchRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/stats", statsRoutes);
+app.use("/api/quality-reviews", qualityReviewRoutes);
 
 app.use((err, req, res, _next) => {
   console.error(err.stack);

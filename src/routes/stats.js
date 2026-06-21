@@ -405,41 +405,62 @@ router.get("/origin-popularity", (req, res) => {
     }
   });
 
-  const results = Object.values(originStats).map((s) => ({
-    origin: s.origin,
-    categories: Array.from(s.categories),
-    orderCount: s.orderCount,
-    totalOrderedQty: s.totalOrderedQty,
-    totalDeliveredQty: s.totalDeliveredQty,
-    contractedAmount: Math.round(s.contractedAmount * 100) / 100,
-    deliveredAmount: Math.round(s.deliveredAmount * 100) / 100,
-    pendingAmount: Math.round(s.pendingAmount * 100) / 100,
-    avgNegotiatedPrice:
-      Math.round(
-        (s.avgNegotiatedPrice.sum / s.avgNegotiatedPrice.count) * 100,
-      ) / 100,
-    avgNegotiationRounds:
-      s.avgNegotiationRounds.count > 0
-        ? Math.round(
-            (s.avgNegotiationRounds.sum / s.avgNegotiationRounds.count) * 100,
-          ) / 100
-        : 0,
-    avgFinalDiscount:
+  const results = Object.values(originStats).map((s) => {
+    const originQuality = store.getOriginQualityStats(s.origin, 5);
+    const avgOverallScore = originQuality
+      ? originQuality.avgOverallScore
+      : null;
+    const avgFinalDiscountFinal =
       s.avgFinalDiscount.count > 0
         ? Math.round(
             (s.avgFinalDiscount.sum / s.avgFinalDiscount.count) * 10000,
           ) / 10000
-        : 1,
-    avgFinalDiscountPct:
-      s.avgFinalDiscount.count > 0
-        ? Math.round(
-            (1 - s.avgFinalDiscount.sum / s.avgFinalDiscount.count) * 10000,
-          ) / 100
-        : 0,
-    totalSavingAmount: Math.round(s.totalSavingAmount * 100) / 100,
-  }));
+        : 1;
+    const popularityScore = store.calcPopularityScore({
+      deliveredAmount: s.deliveredAmount,
+      avgOverallScore,
+      avgDiscount: avgFinalDiscountFinal,
+    });
+    return {
+      origin: s.origin,
+      categories: Array.from(s.categories),
+      orderCount: s.orderCount,
+      totalOrderedQty: s.totalOrderedQty,
+      totalDeliveredQty: s.totalDeliveredQty,
+      contractedAmount: Math.round(s.contractedAmount * 100) / 100,
+      deliveredAmount: Math.round(s.deliveredAmount * 100) / 100,
+      pendingAmount: Math.round(s.pendingAmount * 100) / 100,
+      avgNegotiatedPrice:
+        Math.round(
+          (s.avgNegotiatedPrice.sum / s.avgNegotiatedPrice.count) * 100,
+        ) / 100,
+      avgNegotiationRounds:
+        s.avgNegotiationRounds.count > 0
+          ? Math.round(
+              (s.avgNegotiationRounds.sum / s.avgNegotiationRounds.count) * 100,
+            ) / 100
+          : 0,
+      avgFinalDiscount: avgFinalDiscountFinal,
+      avgFinalDiscountPct:
+        s.avgFinalDiscount.count > 0
+          ? Math.round(
+              (1 - s.avgFinalDiscount.sum / s.avgFinalDiscount.count) * 10000,
+            ) / 100
+          : 0,
+      totalSavingAmount: Math.round(s.totalSavingAmount * 100) / 100,
+      quality: originQuality || {
+        reviewCount: 0,
+        avgOverallScore: null,
+        avgAppearanceScore: null,
+        avgSweetnessScore: null,
+        avgLossRate: null,
+        avgPunctualityScore: null,
+      },
+      popularityScore,
+    };
+  });
 
-  results.sort((a, b) => b.deliveredAmount - a.deliveredAmount);
+  results.sort((a, b) => b.popularityScore - a.popularityScore);
 
   const supplyByOrigin = {};
   store.supplies.forEach((s) => {
@@ -452,6 +473,107 @@ router.get("/origin-popularity", (req, res) => {
   });
 
   res.json({ originStats: results, supplyByOrigin });
+});
+
+router.get("/supplier-ranking", (req, res) => {
+  const { category, origin } = req.query;
+  const merchantMap = {};
+
+  store.orders.forEach((o) => {
+    if (category && o.category !== category) return;
+    if (origin && o.origin !== origin) return;
+    if (!merchantMap[o.merchantId]) {
+      merchantMap[o.merchantId] = {
+        merchantId: o.merchantId,
+        merchantName: o.merchantName,
+        origins: new Set(),
+        categories: new Set(),
+        orderCount: 0,
+        totalOrderedQty: 0,
+        totalDeliveredQty: 0,
+        contractedAmount: 0,
+        deliveredAmount: 0,
+        avgFinalDiscount: { sum: 0, count: 0 },
+      };
+    }
+    const m = merchantMap[o.merchantId];
+    m.origins.add(o.origin);
+    m.categories.add(o.category);
+    m.orderCount += 1;
+    m.totalOrderedQty += o.totalQty;
+    const deliveredQty = o.totalQty - o.remainingQty;
+    m.totalDeliveredQty += deliveredQty;
+    m.contractedAmount += o.totalQty * o.negotiatedPrice;
+    m.deliveredAmount += deliveredQty * o.negotiatedPrice;
+    if (o.finalDiscount != null) {
+      m.avgFinalDiscount.sum += o.finalDiscount;
+      m.avgFinalDiscount.count += 1;
+    }
+  });
+
+  const ranking = Object.values(merchantMap)
+    .map((m) => {
+      const quality = store.getMerchantQualityStats(m.merchantId, 5);
+      const avgFinalDiscount =
+        m.avgFinalDiscount.count > 0
+          ? Math.round(
+              (m.avgFinalDiscount.sum / m.avgFinalDiscount.count) * 10000,
+            ) / 10000
+          : 1;
+      const popularityScore = store.calcPopularityScore({
+        deliveredAmount: m.deliveredAmount,
+        avgOverallScore: quality ? quality.avgOverallScore : null,
+        avgDiscount: avgFinalDiscount,
+      });
+      return {
+        merchantId: m.merchantId,
+        merchantName: m.merchantName,
+        origins: Array.from(m.origins),
+        categories: Array.from(m.categories),
+        orderCount: m.orderCount,
+        totalOrderedQty: m.totalOrderedQty,
+        totalDeliveredQty: m.totalDeliveredQty,
+        contractedAmount: Math.round(m.contractedAmount * 100) / 100,
+        deliveredAmount: Math.round(m.deliveredAmount * 100) / 100,
+        avgFinalDiscount,
+        avgFinalDiscountPct: Math.round((1 - avgFinalDiscount) * 10000) / 100,
+        quality: quality || {
+          reviewCount: 0,
+          avgOverallScore: null,
+          avgLossRate: null,
+          consecutiveHighLossCount: 0,
+          highLossRisk: false,
+        },
+        risk:
+          quality && quality.highLossRisk
+            ? {
+                level: "high",
+                alert: `该供应商最近 ${quality.consecutiveHighLossCount} 批损耗率连续高于8%，撮合时需留意`,
+                consecutiveHighLossCount: quality.consecutiveHighLossCount,
+                recentLossRates: quality.recentLossRates,
+              }
+            : quality && quality.consecutiveHighLossCount > 0
+              ? {
+                  level: "watch",
+                  alert: `该供应商最近 ${quality.consecutiveHighLossCount} 批损耗率偏高，注意观察`,
+                  consecutiveHighLossCount: quality.consecutiveHighLossCount,
+                }
+              : { level: "normal", consecutiveHighLossCount: 0 },
+        popularityScore,
+      };
+    })
+    .sort((a, b) => b.popularityScore - a.popularityScore)
+    .map((r, idx) => ({ ...r, rank: idx + 1 }));
+
+  const highRiskCount = ranking.filter((r) => r.risk.level === "high").length;
+  const watchCount = ranking.filter((r) => r.risk.level === "watch").length;
+
+  res.json({
+    totalSuppliers: ranking.length,
+    highRiskCount,
+    watchCount,
+    ranking,
+  });
 });
 
 module.exports = router;
